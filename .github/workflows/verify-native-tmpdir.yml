@@ -1,0 +1,78 @@
+name: Verify XGBoost4J native extraction
+on:
+  push:
+    branches: [verify/native-tmpdir-10302]
+
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    env:
+      OMP_NUM_THREADS: 2
+    steps:
+      - uses: actions/checkout@v7.0.1
+        with:
+          ref: 780a14ae13d151d9a52a18377e2871fc35f0e756
+          submodules: true
+          persist-credentials: false
+      - uses: actions/setup-java@v6
+        with:
+          distribution: temurin
+          java-version: '17'
+          cache: maven
+          cache-dependency-path: jvm-packages/**/pom.xml
+      - name: Build the JNI library and run Java and Scala tests
+        working-directory: jvm-packages
+        run: |
+          test "$(git rev-parse HEAD)" = "780a14ae13d151d9a52a18377e2871fc35f0e756"
+          mvn -B -ntp -pl xgboost4j -am verify
+          mvn -B -ntp -pl xgboost4j dependency:build-classpath -Dmdep.outputFile="$RUNNER_TEMP/xgboost.cp"
+      - name: Load the packaged native library through DMatrix
+        shell: bash
+        run: |
+          set -euo pipefail
+          lib="$PWD/lib/libxgboost4j.so"
+          pkg=$(find jvm-packages/xgboost4j/target -maxdepth 1 -type f -name 'xgboost4j_*.jar' ! -name '*-tests.jar' ! -name '*-sources.jar' ! -name '*-javadoc.jar' | head -n 1)
+          test -s "$pkg"
+          test -s "$lib"
+          mkdir -p "$RUNNER_TEMP/override/alternate"
+          cp "$lib" "$RUNNER_TEMP/override/alternate/libcustom.so"
+          jar --create --file "$RUNNER_TEMP/override.jar" -C "$RUNNER_TEMP/override" alternate
+          cp="$pkg:$RUNNER_TEMP/override.jar:$(cat "$RUNNER_TEMP/xgboost.cp")"
+          cat > "$RUNNER_TEMP/NativeLoadSmoke.java" <<'JAVA'
+          import java.nio.file.*;
+          import java.util.stream.Stream;
+          import ml.dmlc.xgboost4j.java.DMatrix;
+          class NativeLoadSmoke {
+            public static void main(String[] args) throws Exception {
+              String original = System.getProperty("java.io.tmpdir");
+              DMatrix matrix = new DMatrix(new float[]{1, 2, 3, 4}, 2, 2, Float.NaN);
+              try (Stream<Path> files = Files.list(Paths.get(args[0]))) {
+                Path[] libs = files.toArray(Path[]::new);
+                if (matrix.rowNum() != 2 || matrix.nonMissingNum() != 4 || libs.length != 1 ||
+                    !libs[0].getFileName().toString().startsWith(args[2]) ||
+                    Files.mismatch(libs[0], Paths.get(args[1])) != -1 ||
+                    !original.equals(System.getProperty("java.io.tmpdir"))) {
+                  throw new AssertionError("Unexpected matrix or native extraction");
+                }
+                System.out.println("Loaded " + libs[0].getFileName() + " and verified its bytes");
+              } finally {
+                matrix.dispose();
+              }
+            }
+          }
+          JAVA
+          for mode in standard alternate; do
+            dest=$(mktemp -d)
+            options=()
+            prefix=libxgboost4j
+            if [[ $mode == alternate ]]; then
+              options=(-Dxgboostruntime.native.xgboost4j=/alternate/libcustom.so)
+              prefix=libcustom
+            fi
+            java "-Dxgboostruntime.tmpdir=$dest" "${options[@]}" -cp "$cp" "$RUNNER_TEMP/NativeLoadSmoke.java" "$dest" "$lib" "$prefix"
+            test -z "$(ls -A "$dest")"
+          done
